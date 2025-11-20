@@ -137,15 +137,18 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
         """Cleanup resources when object is destroyed"""
         try:
             import asyncio
-
-            if asyncio.get_event_loop().is_running():
+            if asyncio.get_running_loop():
                 # If we're in an async context, schedule cleanup
                 asyncio.create_task(self.finalize_storages())
             else:
                 # Run cleanup synchronously
                 asyncio.run(self.finalize_storages())
+        except RuntimeError as re:
+            asyncio.run(self.finalize_storages())
         except Exception as e:
             # Use print instead of logger since logger might be cleaned up already
+            import traceback
+            self.logger.warning(traceback.format_exc())
             print(f"Warning: Failed to finalize RAGAnything storages: {e}")
 
     def _create_context_config(self) -> ContextConfig:
