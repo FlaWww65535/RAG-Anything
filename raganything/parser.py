@@ -29,6 +29,8 @@ from typing import (
     TypeVar,
 )
 
+from pandas import read_csv
+
 T = TypeVar("T")
 
 
@@ -53,7 +55,8 @@ class Parser:
     # Define common file formats
     OFFICE_FORMATS = {".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx"}
     IMAGE_FORMATS = {".png", ".jpeg", ".jpg", ".bmp", ".tiff", ".tif", ".gif", ".webp"}
-    TEXT_FORMATS = {".txt", ".md"}
+    TEXT_FORMATS = {".txt", ".md", ".json"}
+    TABLE_FORMATS = {".csv"}
 
     # Class-level logger
     logger = logging.getLogger(__name__)
@@ -1112,7 +1115,7 @@ class MineruParser(Parser):
         """
         Parse text file by first converting to PDF, then parsing with MinerU 2.0
 
-        Supported formats: .txt, .md
+        Supported formats: .txt, .md, .json
 
         Args:
             text_path: Path to the text file (.txt, .md)
@@ -1125,17 +1128,133 @@ class MineruParser(Parser):
         """
         try:
             # Convert text file to PDF using base class method
-            pdf_path = self.convert_text_to_pdf(text_path, output_dir)
+            # Read the text file
+            text_path = Path(text_path)
+            if not text_path.exists():
+                raise FileNotFoundError(f"Text file does not exist: {text_path}")
 
-            # Parse the converted PDF
-            return self.parse_pdf(
-                pdf_path=pdf_path, output_dir=output_dir, lang=lang, **kwargs
-            )
+            # Read all lines from the file
+            content = text_path.read_text(encoding="utf-8")
+
+            # Load or create output_dir
+            if output_dir:
+                output_dir = Path(output_dir)
+            else:
+                output_dir = text_path.parent / "mineru_output"
+            output_dir.mkdir(parents=True, exist_ok=True)
+
+            # Use the file stem for naming
+            file_stem = text_path.stem
+
+            # Prepare content_list in the required format
+            content_list = []
+            block = {
+                "type": "text",
+                "text": content,
+            }
+            content_list.append(block)
+
+            # Write the content_list JSON to file as per MinerU style
+            json_file = output_dir / f"{file_stem}_content_list.json"
+            with open(json_file, "w", encoding="utf-8") as f:
+                import json
+                json.dump(content_list, f, ensure_ascii=False, indent=4)
+
+            return content_list
 
         except Exception as e:
             logging.error(f"Error in parse_text_file: {str(e)}")
             raise
+    def parse_table_file(
+        self,
+        table_path: Union[str, Path],
+        output_dir: Optional[str] = None,
+        lang: Optional[str] = None,
+        **kwargs,
+    ) -> List[Dict[str, Any]]:
+        """
+        Parse text file by first converting to PDF, then parsing with MinerU 2.0
 
+        Supported formats: .csv
+
+        Args:
+            table_path: Path to the table file (.csv)
+            output_dir: Output directory path
+            lang: Document language for OCR optimization
+            **kwargs: Additional parameters for mineru command
+
+        Returns:
+            List[Dict[str, Any]]: List of content blocks
+        """
+        try:
+            # Convert text file to PDF using base class method
+            # Read the text file
+            table_path = Path(table_path)
+            if not table_path.exists():
+                raise FileNotFoundError(f"Table file does not exist: {table_path}")
+
+            # 流式读取，每读取200行，存一个block
+            import pandas as pd
+
+            # Load or create output_dir
+            if output_dir:
+                output_dir = Path(output_dir)
+            else:
+                output_dir = table_path.parent / "mineru_output"
+            output_dir.mkdir(parents=True, exist_ok=True)
+
+            # Use the file stem for naming
+            file_stem = table_path.stem
+
+            # Prepare content_list in the required format (stream and chunk by 200 rows)
+            content_list = []
+            table_dataframe = pd.read_csv(
+                table_path,
+                encoding = "utf-8",
+                encoding_errors = "replace"
+            )
+            def _sample_dataframe(dataframe):
+                num_rows = len(dataframe)
+                if num_rows < 50:
+                    # 小表：全部采样
+                    sample_df = dataframe
+                else:
+                    # 大表：前20行、后20行、随机10行（不重复）
+                    n_head = min(20, num_rows)
+                    n_tail = min(20, num_rows - n_head)
+                    head_df = dataframe.iloc[:n_head]
+                    tail_df = dataframe.iloc[-n_tail:] if n_tail > 0 else dataframe.iloc[0:0]
+                    # 随机采样10行，排除前20和后20行，用drop去重
+                    exclude_idx = set(head_df.index) | set(tail_df.index)
+                    middle_indices = [i for i in dataframe.index if i not in exclude_idx]
+                    n_middle = min(10, len(middle_indices))
+                    if n_middle > 0:
+                        import numpy as np
+                        random_indices = np.random.choice(middle_indices, size=n_middle, replace=False)
+                        random_df = dataframe.loc[random_indices]
+                        sample_df = pd.concat([head_df, tail_df, random_df])
+                    else:
+                        sample_df = pd.concat([head_df, tail_df])
+                return sample_df.to_markdown(index=False)
+            
+            block = {
+                "type": "dataframe",
+                "example": _sample_dataframe(table_dataframe),
+                "file_path": str(table_path),
+            }
+            content_list.append(block)
+
+            # Write the content_list JSON to file as per MinerU style
+            json_file = output_dir / f"{file_stem}_content_list.json"
+            with open(json_file, "w", encoding="utf-8") as f:
+                import json
+                json.dump(content_list, f, ensure_ascii=False, indent=4)
+
+            return content_list
+
+        except Exception as e:
+            logging.error(f"Error in parse_text_file: {str(e)}")
+            raise
     def parse_document(
         self,
         file_path: Union[str, Path],
@@ -1178,6 +1297,8 @@ class MineruParser(Parser):
             return self.parse_office_doc(file_path, output_dir, lang, **kwargs)
         elif ext in self.TEXT_FORMATS:
             return self.parse_text_file(file_path, output_dir, lang, **kwargs)
+        elif ext in self.TABLE_FORMATS:
+            return self.parse_table_file(file_path, output_dir, lang, **kwargs)
         else:
             # For unsupported file types, try as PDF
             logging.warning(

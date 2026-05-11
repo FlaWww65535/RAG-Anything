@@ -4,7 +4,9 @@ Document processing functionality for RAGAnything
 Contains methods for parsing documents and processing multimodal content
 """
 
+from datetime import datetime, timezone
 import os
+import pprint
 import time
 import hashlib
 import json
@@ -20,9 +22,11 @@ from raganything.utils import (
     get_processor_for_type,
 )
 import asyncio
+from lightrag import LightRAG
 from lightrag.utils import compute_mdhash_id
+from collections import defaultdict
 
-
+import inspect
 class ProcessorMixin:
     """ProcessorMixin class containing document processing functionality for RAGAnything"""
 
@@ -101,6 +105,8 @@ class ProcessorMixin:
                     content_hash_data.append(f"image:{item['img_path']}")
                 elif item.get("type") == "table" and item.get("table_body"):
                     content_hash_data.append(f"table:{item['table_body']}")
+                elif item.get("type") == "dataframe" and item.get("example"):
+                    content_hash_data.append(f"dataframe:{item['example']}")
                 elif item.get("type") == "equation" and item.get("text"):
                     content_hash_data.append(f"equation:{item['text']}")
                 else:
@@ -290,7 +296,8 @@ class ProcessorMixin:
             parse_method = self.config.parse_method
         if display_stats is None:
             display_stats = self.config.display_content_stats
-
+        if "source" not in kwargs:
+            kwargs["source"] = os.getenv("PARSER_SOURCE")
         self.logger.info(f"Starting document parsing: {file_path}")
 
         file_path = Path(file_path)
@@ -455,7 +462,7 @@ class ProcessorMixin:
             pipeline_status: Pipeline status object
             pipeline_status_lock: Pipeline status lock
         """
-
+        self.logger.info(inspect.currentframe().f_code.co_name)
         if not multimodal_items:
             self.logger.debug("No multimodal content to process")
             return
@@ -521,6 +528,8 @@ class ProcessorMixin:
 
         except Exception as e:
             self.logger.error(f"Error in multimodal processing: {e}")
+            import traceback
+            traceback.print_exc()
             # Fallback to individual processing if batch processing fails
             self.logger.warning("Falling back to individual multimodal processing")
             await self._process_multimodal_content_individual(
@@ -685,7 +694,11 @@ class ProcessorMixin:
         await self._mark_multimodal_processing_complete(doc_id)
 
     async def _process_multimodal_content_batch_type_aware(
-        self, multimodal_items: List[Dict[str, Any]], file_path: str, doc_id: str
+        self, 
+        multimodal_items: List[Dict[str, Any]], 
+        file_path: str, 
+        doc_id: str, 
+        is_insert: bool = False
     ):
         """
         Type-aware batch processing that selects correct processors based on content type.
@@ -696,6 +709,7 @@ class ProcessorMixin:
             file_path: File path for citation
             doc_id: Document ID for proper association
         """
+        self.logger.info(inspect.currentframe().f_code.co_name)
         if not multimodal_items:
             self.logger.debug("No multimodal content to process")
             return
@@ -729,7 +743,6 @@ class ProcessorMixin:
             async with semaphore:
                 try:
                     content_type = item.get("type", "unknown")
-
                     # Select the correct processor based on content type
                     processor = get_processor_for_type(
                         self.modal_processors, content_type
@@ -757,7 +770,16 @@ class ProcessorMixin:
                         item_info=item_info,
                         entity_name=None,  # Let LLM auto-generate
                     )
-
+                    if hasattr(processor,"route") and callable(processor.route)\
+                        and content_type == "dataframe":
+                        route_type,rules = await processor.route(
+                            item,
+                            content_type,
+                            global_config=self.lightrag.__dict__
+                        )
+                        print(f"route_type: {route_type}, rules: {rules}")
+                    else:
+                        route_type,rules=None,{}
                     # Update progress (non-blocking)
                     async with progress_lock:
                         completed_count += 1
@@ -769,7 +791,7 @@ class ProcessorMixin:
                             self.logger.info(
                                 f"Multimodal chunk generation progress: {completed_count}/{total_items} ({progress_percent:.1f}%)"
                             )
-
+                    item["file_path"] = file_path
                     return {
                         "index": index,
                         "content_type": content_type,
@@ -780,6 +802,8 @@ class ProcessorMixin:
                         "chunk_order_index": existing_chunks_count + index,
                         "processor": processor,  # Keep reference to the processor used
                         "file_path": file_path,  # Add file_path to the result
+                        "route_type":route_type,
+                        "rules":rules
                     }
 
                 except Exception as e:
@@ -805,7 +829,7 @@ class ProcessorMixin:
             asyncio.create_task(
                 process_single_item_with_correct_processor(item, i, file_path)
             )
-            for i, item in enumerate(multimodal_items)
+            for i, item in enumerate(multimodal_items) if item.get("type", "unknown") != "discarded"
         ]
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -826,38 +850,57 @@ class ProcessorMixin:
         self.logger.info(
             f"Generated descriptions for {len(multimodal_data_list)}/{len(multimodal_items)} multimodal items using correct processors"
         )
-
+        llm_based_data_list,rule_based_data_list = \
+            await self._split_route_type_items(
+                multimodal_data_list,
+            )
+        # self.logger.debug(f"llm_based_data_list: {llm_based_data_list}")
+        # self.logger.debug(f"rule_based_data_list: {rule_based_data_list}")
         # Stage 2: Convert to LightRAG chunks format
         lightrag_chunks = self._convert_to_lightrag_chunks_type_aware(
-            multimodal_data_list, file_path, doc_id
+            llm_based_data_list, file_path, doc_id
         )
-
+        # self.logger.debug(f"lightrag_chunks: {lightrag_chunks}")
         # Stage 3: Store chunks to LightRAG storage
         await self._store_chunks_to_lightrag_storage_type_aware(lightrag_chunks)
 
         # Stage 3.5: Store multimodal main entities to entities_vdb and full_entities
         await self._store_multimodal_main_entities(
-            multimodal_data_list, lightrag_chunks, file_path, doc_id
+            llm_based_data_list, file_path, doc_id
         )
 
         # Track chunk IDs for doc_status update
-        chunk_ids = list(lightrag_chunks.keys())
 
         # Stage 4: Use LightRAG's batch entity relation extraction
+
         chunk_results = await self._batch_extract_entities_lightrag_style_type_aware(
             lightrag_chunks
         )
+        if rule_based_data_list:
+            rule_based_chunk_results,rule_based_chunks = await self._batch_extract_entities_rule_based_type_aware(
+                rule_based_data_list,file_path, doc_id
+            )
+            lightrag_chunks.update(rule_based_chunks)
+            chunk_results.extend(rule_based_chunk_results)
+        chunk_ids = list(lightrag_chunks.keys())
+        # self.logger.debug(f"chunk_results:\n{pprint.pformat(chunk_results)}")
 
         # Stage 5: Add belongs_to relations (multimodal-specific)
         enhanced_chunk_results = await self._batch_add_belongs_to_relations_type_aware(
             chunk_results, multimodal_data_list
         )
+        # import pprint
+        # self.logger.debug(f"enhanced:\n{pprint.pformat(enhanced_chunk_results)}")
+        #RAGAnything.dump_raw_entities_and_relations
+        await self.dump_raw_entities_and_relations(enhanced_chunk_results,doc_id)
 
         # Stage 6: Use LightRAG's batch merge
-        await self._batch_merge_lightrag_style_type_aware(
-            enhanced_chunk_results, file_path, doc_id
-        )
-
+        if is_insert:
+            await self._batch_merge_lightrag_style_type_aware(
+                enhanced_chunk_results, file_path, doc_id
+            )
+        else:
+            await self.lightrag._insert_done()
         # Stage 7: Update doc_status with integrated chunks_list
         await self._update_doc_status_with_chunks_type_aware(doc_id, chunk_ids)
 
@@ -867,39 +910,64 @@ class ProcessorMixin:
         """Convert multimodal data to LightRAG standard chunks format"""
 
         chunks = {}
-
+        self.logger.debug("convert_to_chunks")
         for data in multimodal_data_list:
             description = data["description"]
             entity_info = data["entity_info"]
             chunk_order_index = data["chunk_order_index"]
             content_type = data["content_type"]
             original_item = data["original_item"]
+            if content_type == "dataframe":
+                formatted_chunk_content_list = self._apply_chunk_template(
+                    content_type, original_item, description
+                )
+                self.logger.debug(f"chunk_hard_case_formatted_chunk_list:{formatted_chunk_content_list}")
+                for formatted_chunk_content in formatted_chunk_content_list:
+                    chunk_id = compute_mdhash_id(formatted_chunk_content, prefix="chunk-")
 
-            # Apply the appropriate chunk template based on content type
-            formatted_chunk_content = self._apply_chunk_template(
-                content_type, original_item, description
-            )
+                    # Calculate tokens
+                    tokens = len(self.lightrag.tokenizer.encode(formatted_chunk_content))
 
-            # Generate chunk_id
-            chunk_id = compute_mdhash_id(formatted_chunk_content, prefix="chunk-")
+                    # Build LightRAG standard chunk format
+                    chunks[chunk_id] = {
+                        "content": formatted_chunk_content,  # Now uses the templated content
+                        "tokens": tokens,
+                        "full_doc_id": doc_id,
+                        "chunk_order_index": chunk_order_index,
+                        "file_path": os.path.basename(file_path),
+                        "llm_cache_list": [],  # LightRAG will populate this field
+                        # Multimodal-specific metadata
+                        "is_multimodal": True,
+                        "modal_entity_name": entity_info["entity_name"],
+                        "original_type": data["content_type"],
+                        "page_idx": data["item_info"].get("page_idx", 0),
+                    }
+            else:
+                # Apply the appropriate chunk template based on content type
+                formatted_chunk_content = self._apply_chunk_template(
+                    content_type, original_item, description
+                )
 
-            # Calculate tokens
-            tokens = len(self.lightrag.tokenizer.encode(formatted_chunk_content))
+                # Generate chunk_id
+                chunk_id = compute_mdhash_id(formatted_chunk_content, prefix="chunk-")
 
-            # Build LightRAG standard chunk format
-            chunks[chunk_id] = {
-                "content": formatted_chunk_content,  # Now uses the templated content
-                "tokens": tokens,
-                "full_doc_id": doc_id,
-                "chunk_order_index": chunk_order_index,
-                "file_path": os.path.basename(file_path),
-                "llm_cache_list": [],  # LightRAG will populate this field
-                # Multimodal-specific metadata
-                "is_multimodal": True,
-                "modal_entity_name": entity_info["entity_name"],
-                "original_type": data["content_type"],
-                "page_idx": data["item_info"].get("page_idx", 0),
-            }
+                # Calculate tokens
+                tokens = len(self.lightrag.tokenizer.encode(formatted_chunk_content))
+
+                # Build LightRAG standard chunk format
+                chunks[chunk_id] = {
+                    "content": formatted_chunk_content,  # Now uses the templated content
+                    "tokens": tokens,
+                    "full_doc_id": doc_id,
+                    "chunk_order_index": chunk_order_index,
+                    "file_path": os.path.basename(file_path),
+                    "llm_cache_list": [],  # LightRAG will populate this field
+                    # Multimodal-specific metadata
+                    "is_multimodal": True,
+                    "modal_entity_name": entity_info["entity_name"],
+                    "original_type": data["content_type"],
+                    "page_idx": data["item_info"].get("page_idx", 0),
+                }
 
         self.logger.debug(
             f"Converted {len(chunks)} multimodal items to multimodal chunks format"
@@ -907,8 +975,8 @@ class ProcessorMixin:
         return chunks
 
     def _apply_chunk_template(
-        self, content_type: str, original_item: Dict[str, Any], description: str
-    ) -> str:
+        self, content_type: str, original_item: Dict[str, Any], description: str,get_df:bool = False
+    ) -> str|List[str]:
         """
         Apply the appropriate chunk template based on content type
 
@@ -944,7 +1012,6 @@ class ProcessorMixin:
                 table_caption = original_item.get("table_caption", [])
                 table_body = original_item.get("table_body", "")
                 table_footnote = original_item.get("table_footnote", [])
-
                 return PROMPTS["table_chunk"].format(
                     table_img_path=table_img_path,
                     table_caption=", ".join(table_caption) if table_caption else "None",
@@ -954,7 +1021,41 @@ class ProcessorMixin:
                     else "None",
                     enhanced_caption=description,
                 )
-
+            elif content_type == "dataframe":
+                table_body = original_item.get("example", "")
+                table_img_path = original_item.get("img_path", "")
+                table_caption = original_item.get("table_caption", [])
+                table_footnote = original_item.get("table_footnote", [])
+                table_path = original_item.get("file_path","")
+                import pandas as pd
+                formatted_chunks = []
+                df_list = []
+                if table_path:
+                    table_dataframe = pd.read_csv(
+                        table_path,
+                        chunksize=int(os.getenv("TABLE_CHUNK_SIZE", 50)),
+                        encoding = "utf-8",
+                        encoding_errors = "replace"
+                    )
+                    for chunk in table_dataframe:
+                        df_list.append(chunk)
+                        table_body = chunk.to_markdown(index=False)
+                        formatted_chunks.append(
+                            PROMPTS["table_chunk"].format(
+                                table_img_path=table_img_path,
+                                table_caption=", ".join(table_caption) if table_caption else "None",
+                                table_body=table_body,
+                                table_footnote=", ".join(table_footnote)
+                                if table_footnote
+                                else "None",
+                                enhanced_caption=description,
+                            )
+                        )
+                else:
+                    self.logger.warning(f"Empty table_path")
+                if get_df:
+                    return formatted_chunks,df_list
+                return formatted_chunks
             elif content_type == "equation":
                 equation_text = original_item.get("text", "")
                 equation_format = original_item.get("text_format", "")
@@ -1001,7 +1102,6 @@ class ProcessorMixin:
     async def _store_multimodal_main_entities(
         self,
         multimodal_data_list: List[Dict[str, Any]],
-        lightrag_chunks: Dict[str, Any],
         file_path: str,
         doc_id: str = None,
     ):
@@ -1027,12 +1127,13 @@ class ProcessorMixin:
             description = data["description"]
             content_type = data["content_type"]
             original_item = data["original_item"]
-
             # Apply the same chunk template to get the formatted content
             formatted_chunk_content = self._apply_chunk_template(
                 content_type, original_item, description
             )
-
+            if isinstance(formatted_chunk_content, list):
+                formatted_chunk_content = formatted_chunk_content[0]
+                
             # Generate chunk_id using the formatted content (same as in _convert_to_lightrag_chunks)
             chunk_id = compute_mdhash_id(formatted_chunk_content, prefix="chunk-")
 
@@ -1148,6 +1249,128 @@ class ProcessorMixin:
             )
             raise
 
+    async def _split_route_type_items(self, multimodal_item_lists: List[Dict[str, Any]]):
+        """
+        Split items into rule based and llm based items (for dataframe routing).
+        Returns: (llm_items, rule_based_items)
+        rule_based_items: List of dict containing {"item":..., "rules":..., "route_type":...}
+        llm_items: List of dicts (just those without route_type or with 'llm')
+        """
+        llm_based_items = []
+        rule_based_dataframe_items = []
+        for item in multimodal_item_lists:
+            route_type = item.get('route_type', None)
+            rules = item.get('rules', None)
+            # 需要是dataframe类型并且route_type是easy
+            if item.get("content_type") == "dataframe" and route_type == "easy" and rules:
+                rule_based_dataframe_items.append(item)
+            else:
+                llm_based_items.append(item)
+        return llm_based_items, rule_based_dataframe_items
+
+    
+    async def _batch_extract_entities_rule_based_type_aware(
+        self,rule_based_items:Dict[str,Any],file_path, doc_id
+    ):
+        """Use LightRAG's extract_entities for batch entity relation extraction"""
+        from lightrag.kg.shared_storage import (
+            get_namespace_data,
+            get_pipeline_status_lock,
+        )
+        from lightrag.operate import extract_entities
+
+        # Get pipeline status (consistent with LightRAG)
+        pipeline_status = await get_namespace_data("pipeline_status")
+        pipeline_status_lock = get_pipeline_status_lock()
+        chunk_results = []
+        chunks = {}
+        for item in rule_based_items:
+            rules = item["rules"]
+            route_type = item["route_type"]
+            description = item["description"]
+            entity_info = item["entity_info"]
+            chunk_order_index = item["chunk_order_index"]
+            content_type = item["content_type"]
+            original_item = item["original_item"]
+            if route_type != "easy" or content_type != "dataframe":
+                continue
+            
+
+            formatted_chunk_content_list,df_list = self._apply_chunk_template(
+                content_type, original_item, description,get_df = True
+            )
+            for formatted_chunk_content,df in zip(formatted_chunk_content_list,df_list):
+                chunk_id = compute_mdhash_id(formatted_chunk_content, prefix="chunk-")
+                tokens = len(self.lightrag.tokenizer.encode(formatted_chunk_content))
+                chunks[chunk_id] = {
+                    "content": formatted_chunk_content,  # Now uses the templated content
+                    "tokens": tokens,
+                    "full_doc_id": doc_id,
+                    "chunk_order_index": chunk_order_index,
+                    "file_path": os.path.basename(file_path),
+                    "llm_cache_list": [],  # LightRAG will populate this field
+                    # Multimodal-specific metadata
+                    "is_multimodal": True,
+                    "modal_entity_name": entity_info["entity_name"],
+                    "original_type": item["content_type"],
+                    "page_idx": item["item_info"].get("page_idx", 0),
+                }
+        
+                # 1. Prepare entity node(s)
+                entity_names = rules.get("entity_name", [])
+                entity_type = rules.get("entity_type", "")
+                # attributes and relations may be missing in rules
+                attributes = rules.get("attributes", {})
+                relations = rules.get("relations", {})
+                maybe_nodes = defaultdict(list)
+                maybe_edges = defaultdict(list)
+                for idx, row in df.iterrows():
+                    # 获取这个/这些列的值
+                    ent_val = '-'.join([str(row[ename]) for ename in entity_names if ename in row.index])
+                    # 检查attributes的key是否在row的列名中
+                    attr_col_names = [k for k in attributes.keys() if k in row.index]
+                    
+                    description = ", ".join([f"{aname}:{row[aname]}" for aname in attr_col_names])
+                    node = {
+                        "entity_name": ent_val,
+                        "entity_type": entity_type,
+                        "description": description,
+                        "source_id": chunk_id,  # May need adaptation
+                        "file_path": item.get("file_path", ""),
+                        "timestamp": int(item.get("timestamp", 0)),
+                    }
+                    # 你可以根据需要添加更多属性
+                    maybe_nodes[ent_val].append(node)
+
+                    # 2. Prepare edge(s) if relations exist
+                    # Each relation is: {<column_name>: <relation_type>}
+                    for column, relation_type in relations.items():
+                        # 与 node 构造方式类似地构造 edge
+                        src_entity_name = ent_val
+                        tgt_entity_name = str(row[column]) if column in row else ""
+                        edge_description = f"{src_entity_name} {relation_type} {tgt_entity_name}"
+                        edge = {
+                            "src_id": src_entity_name,
+                            "tgt_id": tgt_entity_name,
+                            "relation_type": relation_type,
+                            "weight": 1.0,
+                            "description": edge_description,
+                            "keywords": relation_type,
+                            "source_id": chunk_id,
+                            "file_path": item.get("file_path", ""),
+                            "timestamp": int(item.get("timestamp", 0)),
+                        }
+                        maybe_edges[(src_entity_name,tgt_entity_name)].append(edge)
+
+                # Each rule_based item produces a pair of (maybe_nodes, maybe_edges)
+                chunk_results.append((maybe_nodes, maybe_edges))
+
+
+        self.logger.info(
+            f"Extracted entities based on rules from {len(chunk_results)} multimodal chunks"
+        )
+        return chunk_results,chunks
+
     async def _batch_extract_entities_lightrag_style_type_aware(
         self, lightrag_chunks: Dict[str, Any]
     ) -> List[Tuple]:
@@ -1157,7 +1380,8 @@ class ProcessorMixin:
             get_pipeline_status_lock,
         )
         from lightrag.operate import extract_entities
-
+        if not lightrag_chunks:
+            return []
         # Get pipeline status (consistent with LightRAG)
         pipeline_status = await get_namespace_data("pipeline_status")
         pipeline_status_lock = get_pipeline_status_lock()
@@ -1438,6 +1662,7 @@ class ProcessorMixin:
             **kwargs: Additional parameters for parser (e.g., lang, device, start_page, end_page, formula, table, backend, source)
         """
         # Ensure LightRAG is initialized
+        self.logger.info(inspect.currentframe().f_code.co_name)
         await self._ensure_lightrag_initialized()
 
         # Use config defaults if not provided
@@ -1458,10 +1683,18 @@ class ProcessorMixin:
         # Use provided doc_id or fall back to content-based doc_id
         if doc_id is None:
             doc_id = content_based_doc_id
+        
+        status = await self.lightrag.doc_status.get_by_id(doc_id)
+        if status and status["status"]=="failed":
+            self.logger.warning(f"Found failed file {status['file_path']}, skip...")
+            return
 
         # Step 2: Separate text and multimodal content
         text_content, multimodal_items = separate_content(content_list)
-
+        # self.logger.info(
+        #     f"text_content:\n{text_content}"
+        #     f"multimodal_items:\n{multimodal_items}"
+        # )
         # Step 2.5: Set content source for context extraction in multimodal processing
         if hasattr(self, "set_content_source_for_context") and multimodal_items:
             self.logger.info(
@@ -1485,6 +1718,19 @@ class ProcessorMixin:
 
         # Step 4: Process multimodal content (using specialized processors)
         if multimodal_items:
+            if not text_content.strip():
+                self.logger.info(f"Found pure multimodal document {doc_id}")
+                await self.lightrag.doc_status.upsert({
+                    doc_id: {
+                        "status": DocStatus.PROCESSED,
+                        "file_path": file_path,
+                        "content_summary": "",
+                        "content_length": 0,
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                        "multimodal_processed": False,
+                    }
+                })
             await self._process_multimodal_content(multimodal_items, file_path, doc_id)
         else:
             # If no multimodal content, mark multimodal processing as complete

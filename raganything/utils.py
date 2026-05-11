@@ -8,6 +8,7 @@ import base64
 from typing import Dict, List, Any, Tuple
 from pathlib import Path
 from lightrag.utils import logger
+from lightrag.lightrag import LightRAG
 
 
 def separate_content(
@@ -140,7 +141,7 @@ def validate_image_file(image_path: str, max_size_mb: int = 50) -> bool:
 
 
 async def insert_text_content(
-    lightrag,
+    lightrag:LightRAG,
     input: str | list[str],
     split_by_character: str | None = None,
     split_by_character_only: bool = False,
@@ -235,7 +236,7 @@ def get_processor_for_type(modal_processors: Dict[str, Any], content_type: str):
     # Direct mapping to corresponding processor
     if content_type == "image":
         return modal_processors.get("image")
-    elif content_type == "table":
+    elif content_type == "table" or content_type == "dataframe":
         return modal_processors.get("table")
     elif content_type == "equation":
         return modal_processors.get("equation")

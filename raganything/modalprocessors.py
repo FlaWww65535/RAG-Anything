@@ -13,14 +13,25 @@ import re
 import json
 import time
 import base64
+import os
 from typing import Dict, Any, Tuple, List
 from pathlib import Path
 from dataclasses import dataclass
+class Route_Counter:
+    def __init__(self):
+        self.count = 0
+    def increment(self):
+        self.count += 1
+    def get_count(self):
+        return self.count
+counter = Route_Counter()
 
 from lightrag.utils import (
+    VERBOSE_DEBUG,
     logger,
     compute_mdhash_id,
 )
+from lightrag.constants import DEFAULT_ENTITY_TYPES
 from lightrag.lightrag import LightRAG
 from dataclasses import asdict
 from lightrag.kg.shared_storage import get_namespace_data, get_pipeline_status_lock
@@ -412,7 +423,7 @@ class BaseModalProcessor:
         """
         self.content_source = content_source
         self.content_format = content_format
-        logger.info(f"Content source set with format: {content_format}")
+        logger.debug(f"Content source set with format: {content_format}")
 
     def _get_context_for_item(self, item_info: Dict[str, Any]) -> str:
         """Get context for current processing item
@@ -642,8 +653,8 @@ class BaseModalProcessor:
 
     def _extract_fields_with_regex(self, response: str) -> dict:
         """Extract required fields using regex as last resort"""
-        logger.warning("Using regex fallback for JSON parsing")
-
+        logger.warning(f"Using regex fallback for JSON parsing\n")
+        logger.debug(f"Content:\n{response}")
         # Extract detailed_description
         desc_match = re.search(
             r'"detailed_description":\s*"([^"]*(?:\\.[^"]*)*)"', response, re.DOTALL
@@ -1050,7 +1061,10 @@ class TableModalProcessor(BaseModalProcessor):
 
             table_img_path = content_data.get("img_path")
             table_caption = content_data.get("table_caption", [])
-            table_body = content_data.get("table_body", "")
+            if content_type == "dataframe":
+                table_body = content_data.get("example", "")
+            else:
+                table_body = content_data.get("table_body", "")
             table_footnote = content_data.get("table_footnote", [])
 
             # Extract context for current item
@@ -1097,7 +1111,12 @@ class TableModalProcessor(BaseModalProcessor):
             return enhanced_caption, entity_info
 
         except Exception as e:
-            logger.error(f"Error generating table description: {e}")
+            import traceback
+            logger.error(
+                "Error generating table description:\n"
+                f"{type(e).__name__}: {e}\n"
+                f"{traceback.format_exc()}"
+            )
             # Fallback processing
             fallback_entity = {
                 "entity_name": entity_name
@@ -1199,6 +1218,7 @@ class TableModalProcessor(BaseModalProcessor):
         except (json.JSONDecodeError, AttributeError, ValueError) as e:
             logger.error(f"Error parsing table analysis response: {e}")
             logger.debug(f"Raw response: {response}")
+                
             fallback_entity = {
                 "entity_name": entity_name
                 if entity_name
@@ -1207,6 +1227,105 @@ class TableModalProcessor(BaseModalProcessor):
                 "summary": response[:100] + "..." if len(response) > 100 else response,
             }
             return response, fallback_entity
+    async def route(
+        self,
+        modal_content,
+        content_type: str,
+        global_config: Dict[str, Any] = None,
+    ):
+        try:
+            if isinstance(modal_content, str):
+                try:
+                    content_data = json.loads(modal_content)
+                except json.JSONDecodeError:
+                    content_data = {"table_body": modal_content}
+            else:
+                content_data = modal_content
+            route_enabled = os.getenv("ROUTE_ENABLED",False)
+            if route_enabled == "False":
+                return "hard",{}
+
+            if content_type == "dataframe":
+                table_body = content_data.get("example", "")
+            else:
+                table_body = content_data.get("table_body", "")
+            schema = content_data.get("schema", "")
+            entity_types = global_config.get("entity_types", DEFAULT_ENTITY_TYPES)
+            route_prompt = PROMPTS["table_route_prompt"].format(
+                table_body=table_body,
+                schema = schema,
+                entity_types = entity_types,
+            )
+            # Call LLM for table analysis
+            response = await self.modal_caption_func(
+                route_prompt,
+                system_prompt=PROMPTS["TABLE_ANALYSIS_SYSTEM"],
+            )
+
+            # Parse response (reuse existing logic)
+            route_type,rules = self._parse_route_response(response)
+            if route_type == "easy":
+                counter.increment()
+            return route_type,rules
+
+        except Exception as e:
+            import traceback
+            logger.error(
+                "Error generating table routing:\n"
+                f"{type(e).__name__}: {e}\n"
+                f"{traceback.format_exc()}"
+            )
+            # Fallback processing
+            fallback_type = "hard"            
+            return fallback_type,{}
+    def _parse_route_response(
+        self, response: str
+    ) -> Tuple[str, Dict[str, Any]]:
+        """Parse table analysis response"""
+        try:
+            response_data = self._robust_json_parse(response)
+            """
+            Your output MUST follow the format bellow:
+            {{
+                "type": <easy|hard>,
+                "rules":{{
+                    "entity_name":[<column_names>],
+                    "relations":{{
+                        "<column_name>":<relation_type>,
+                        ...
+                    }}
+                    "attributes"{{
+                        "<column_name>":<attribute_type>,
+                        ...
+                    }}
+                }}
+            }}
+            """
+            route_type = response_data.get("type", "")
+            if route_type == "easy":
+                rules = response_data.get("rules", "")
+                if not rules:
+                    raise ValueError("Easy type but no rules provided")
+            else:
+                rules = {}
+            return route_type,rules
+
+        except (json.JSONDecodeError, AttributeError, ValueError) as e:
+            logger.error(f"Error parsing table analysis response: {e}")
+            logger.debug(f"Raw response: {response}")
+            fallback_type = "hard"            
+            return fallback_type,{}
+    def _rule_based_extraction(self, rules: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+        """
+        Rule based extraction
+        Return:
+        Tuple[maybe_nodes,maybe_edges]   
+        """
+        try:
+            return rules
+        except Exception as e:
+            logger.error(f"Error parsing table analysis response: {e}")
+            return [],[]
 
 
 class EquationModalProcessor(BaseModalProcessor):

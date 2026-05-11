@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, TYPE_CHECKING
 import time
 
+from tqdm import tqdm
+
 from .batch_parser import BatchParser, BatchProcessingResult
 
 if TYPE_CHECKING:
@@ -86,9 +88,19 @@ class BatchMixin:
                 pattern = f"*{file_ext}"
             files_to_process.extend(folder_path_obj.glob(pattern))
 
+
+
         if not files_to_process:
             self.logger.warning(f"No supported files found in {folder_path}")
             return
+        
+        k = len(files_to_process)
+        pbar = tqdm(
+            total=k, 
+            ncols=120,
+            desc="Processing Document:",  # 初始描述
+            bar_format='{bar:60}| {n_fmt}/{total_fmt} {desc}'
+        )
 
         self.logger.info(
             f"Found {len(files_to_process)} files to process in {folder_path}"
@@ -102,9 +114,11 @@ class BatchMixin:
         semaphore = asyncio.Semaphore(max_workers)
         tasks = []
 
-        async def process_single_file(file_path: Path):
+        async def process_single_file(file_path: Path,pbar):
             async with semaphore:
                 try:
+                    file_name = file_path.name
+                    pbar.set_description(f"Processing document {file_name}")
                     await self.process_document_complete(
                         str(file_path),
                         output_dir=output_dir,
@@ -112,19 +126,22 @@ class BatchMixin:
                         split_by_character=split_by_character,
                         split_by_character_only=split_by_character_only,
                     )
+                    pbar.update(1)
                     return True, str(file_path), None
                 except Exception as e:
-                    self.logger.error(f"Failed to process {file_path}: {str(e)}")
+                    import traceback
+                    self.logger.error(f"Failed to process {file_path}: {str(e)}\n{traceback.format_exc()}")
+                    pbar.update(1)
                     return False, str(file_path), str(e)
 
         # Create tasks for all files
         for file_path in files_to_process:
-            task = asyncio.create_task(process_single_file(file_path))
+            task = asyncio.create_task(process_single_file(file_path,pbar))
             tasks.append(task)
 
         # Wait for all tasks to complete
         results = await asyncio.gather(*tasks, return_exceptions=True)
-
+        pbar.close()
         # Process results
         successful_files = []
         failed_files = []

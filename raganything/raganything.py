@@ -354,6 +354,10 @@ class RAGAnything(QueryMixin, ProcessorMixin, BatchMixin):
             error_msg = f"Unexpected error during LightRAG initialization: {str(e)}"
             self.logger.error(error_msg, exc_info=True)
             return {"success": False, "error": error_msg}
+    async def dump_raw_entities_and_relations(self,enhanced_chunk_results,doc_id):
+        self.logger.info("run ragany dump")
+        await self.lightrag.dump_raw_entities_and_relations(enhanced_chunk_results,doc_id)
+        
 
     async def finalize_storages(self):
         """Finalize all storages including parse cache and LightRAG storages

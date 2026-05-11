@@ -159,6 +159,52 @@ Footnotes: {table_footnote}
 
 Focus on extracting meaningful insights and relationships from the tabular data in the context of the surrounding content."""
 
+PROMPTS[
+    "table_route_prompt"
+] = """
+Please analyze this table content and classify the difficulty of entity extraction.
+Your task are as below:
+#Difficulty Classification
+    Output <easy|hard>.
+
+    easy: The table schema is explicit; each row represents a well-defined entity, and each column corresponds to an attribute or relationship. Entity construction can be performed directly with rule-based extraction.
+
+    hard: The table does not clearly encode entity boundaries or mixes multiple entity types, or requires contextual interpretation. A large model is needed to extract entities reliably.
+    If the pattern of table is not clear, or the table tuple is not entity semantically, output hard.
+#Rule generation
+    For easy type, provide detailed and executable extraction rules.
+    Rule based entity extraction treat each row as a specific entity, extract one or some columns as its name, some as attributes of this entity, some as other entities' name that has a relationship with the entity of this row.
+Your input includes:
+1)table schema
+2)a sample, include head, tail, random rows,
+3)entity type catagories
+Your output MUST follow the format bellow:
+{{
+    "type": <easy|hard>,
+    "rules":{{
+        "entity_name":[<column_names>],
+        "entity_type":<entity_type>,
+        "relations":{{
+            "<column_name>":<relation_type>,
+            ...
+        }}
+        "attributes"{{
+            "<column_name>":<attribute_type>,
+            ...
+        }}
+    }}
+}}
+- Output rules only for easy type.
+- Your output MUST be in JSON format that can be directly solved. No extra information. 
+- Entity type MUST be one of the provided categories.
+Table content:
+table:{table_body}
+schema:{schema}
+
+Entity types: {entity_types}
+output:
+"""
+
 # Equation analysis prompt template
 PROMPTS[
     "equation_prompt"
